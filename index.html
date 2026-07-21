@@ -1,0 +1,458 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Region Split — Sales Summary</title>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js"></script>
+<style>
+  :root { --blue:#1f3864; --lt:#eef2f8; --ok:#1a7d36; --err:#b3261e; }
+  * { box-sizing:border-box; }
+  body { font-family:"Segoe UI",system-ui,sans-serif; margin:0; background:#f6f7fa; color:#222; }
+  header { background:var(--blue); color:#fff; padding:18px 28px; }
+  header h1 { margin:0; font-size:20px; font-weight:600; }
+  header p { margin:4px 0 0; font-size:13px; opacity:.85; }
+  main { max-width:860px; margin:28px auto; padding:0 16px; }
+  .card { background:#fff; border:1px solid #dde3ee; border-radius:10px; padding:26px; margin-bottom:18px; }
+  #drop { border:2px dashed #9db1d3; border-radius:10px; padding:44px 20px; text-align:center;
+          cursor:pointer; transition:.15s; background:var(--lt); }
+  #drop.hover { border-color:var(--blue); background:#e2e9f6; }
+  #drop strong { color:var(--blue); }
+  #drop small { display:block; margin-top:8px; color:#667; }
+  #bar { height:10px; background:#e3e7ef; border-radius:5px; overflow:hidden; margin:14px 0 6px; display:none; }
+  #fill { height:100%; width:0; background:var(--blue); transition:width .2s; }
+  #msg { font-size:14px; min-height:20px; }
+  #msg.err { color:var(--err); font-weight:600; }
+  #dl { display:none; margin-top:14px; }
+  #dl a { display:inline-block; background:var(--ok); color:#fff; text-decoration:none;
+          padding:12px 22px; border-radius:8px; font-weight:600; font-size:15px; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; margin-top:14px; }
+  th,td { border:1px solid #dde3ee; padding:4px 8px; text-align:right; }
+  th:first-child, td:first-child { text-align:left; }
+  thead th { background:var(--lt); position:sticky; top:0; }
+  #tblwrap { display:none; max-height:340px; overflow:auto; }
+  footer { text-align:center; font-size:12px; color:#889; margin:24px 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Region Split — Sales, Incentive, Outstanding, Collections &amp; Participation</h1>
+  <p>Upload the daily summary workbook (.xlsb) → download one workbook per region. Everything runs in your browser; the file is never uploaded to any server.</p>
+</header>
+<main>
+  <div class="card">
+    <div id="drop">
+      <strong>Click to choose the .xlsb file</strong> or drag &amp; drop it here
+      <small>File: "Summary of Sales , Incentive , Outstanding , Collections , Participation - &lt;month&gt;.xlsb"</small>
+    </div>
+    <input type="file" id="file" accept=".xlsb" style="display:none">
+    <div id="bar"><div id="fill"></div></div>
+    <div id="msg"></div>
+    <div id="dl"><a id="dla" download>⬇ Download all 11 region workbooks (ZIP)</a></div>
+  </div>
+  <div class="card" id="tblwrap">
+    <b>Rows per region (for quick checking)</b>
+    <table id="tbl"></table>
+  </div>
+</main>
+<footer>Outputs are .xlsb, values-only, original colours &amp; formats preserved · Regions: East, North I–II, West I–III, South I–V</footer>
+<script>
+/* Region splitter core — binary .xlsb surgery, no format conversion.
+   Works in browser and Node. Requires JSZip (passed in). */
+"use strict";
+
+const RS_REGIONS = { "East":"E","North I":"N1","North II":"N2","West I":"W1","West II":"W2",
+  "West III":"W3","South I":"S1","South II":"S2","South III":"S3","South IV":"S4","South V":"S5" };
+const RS_MAXW = 45, RS_PAD = 1.6;
+const dec16 = new TextDecoder("utf-16le"), dec8 = new TextDecoder("utf-8");
+
+function cfgForSheet(name) {          // -> [top, col1based, mode] or null=copy verbatim
+  const n = name.toLowerCase().trim();
+  if (n === "location master")   return [1, 2, "locmaster"];
+  if (n === "product master")    return [0, 0, "keep"];
+  if (n === "summary")           return [5, 3, "region"];
+  if (n === "st level summary")  return [5, 3, "region"];
+  if (n === "daywise")           return [4, 5, "region"];
+  if (n === "asm monthly inc")   return [4, 3, "region"];
+  if (n === "asm qtr inc")       return [4, 3, "asm_qtr"];
+  if (n === "st monthly inc")    return [4, 4, "region"];
+  if (n === "st qtr inc")        return [4, 4, "st_qtr"];
+  if (n.endsWith("dump"))        return [3, 2, "plant"];
+  if (n === "cust master")       return [3, 6, "region"];
+  if (n === "overall collection")return [3, 8, "region"];
+  if (n === "mb outstanding")    return [4, 1, "region"];
+  if (n.includes("cases grace")) return [1, 1, "region"];
+  return null;
+}
+
+/* ---------- BIFF12 plumbing ---------- */
+function* records(u8) {
+  let i = 0; const n = u8.length;
+  while (i < n) {
+    let b0 = u8[i++], rid = b0 & 0x7F;
+    if (b0 & 0x80) { const b1 = u8[i++]; rid |= (b1 & 0x7F) << 7; }
+    let sz = 0, sh = 0;
+    for (;;) { const b = u8[i++]; sz |= (b & 0x7F) << sh; if (!(b & 0x80)) break; sh += 7; }
+    yield [rid, u8.subarray(i, i + sz)];
+    i += sz;
+  }
+}
+class Writer {
+  constructor() { this.parts = []; this.len = 0; }
+  rec(rid, p) {
+    const h = [];
+    if (rid < 0x80) h.push(rid); else { h.push((rid & 0x7F) | 0x80, rid >> 7); }
+    let sz = p.length;
+    for (;;) { const b = sz & 0x7F; sz >>= 7; h.push(b | (sz ? 0x80 : 0)); if (!sz) break; }
+    this.parts.push(new Uint8Array(h), p); this.len += h.length + p.length;
+  }
+  bytes() {
+    const out = new Uint8Array(this.len); let o = 0;
+    for (const p of this.parts) { out.set(p, o); o += p.length; }
+    return out;
+  }
+}
+const i32 = (p, o) => new DataView(p.buffer, p.byteOffset + o, 4).getInt32(0, true);
+const f64 = (p, o) => new DataView(p.buffer, p.byteOffset + o, 8).getFloat64(0, true);
+function setI32(p, o, v) { new DataView(p.buffer, p.byteOffset + o, 4).setInt32(0, v, true); }
+function rkNum(v) {
+  const fx = v & 1, fi = v & 2; let num;
+  if (fi) num = v >> 2;
+  else { const b = new ArrayBuffer(8), d = new DataView(b);
+         d.setUint32(0, 0, true); d.setUint32(4, (v & 0xFFFFFFFC) >>> 0, true);
+         num = d.getFloat64(0, true); }
+  return fx ? num / 100 : num;
+}
+function wstr(p, o) { const cch = i32(p, o); return dec16.decode(p.subarray(o + 4, o + 4 + cch * 2)); }
+
+function parseSst(u8) {
+  const sst = [];
+  for (const [rid, p] of records(u8)) if (rid === 19) sst.push(wstr(p, 1));
+  return sst;
+}
+function cellValue(rid, p, sst) {
+  if (rid === 7)  return sst[i32(p, 8)];
+  if (rid === 2)  return rkNum(i32(p, 8));
+  if (rid === 5 || rid === 9) return f64(p, 8);
+  if (rid === 6 || rid === 8) return wstr(p, 8);
+  if (rid === 3 || rid === 11) return "#ERR";
+  if (rid === 4 || rid === 10) return !!p[8];
+  return null;
+}
+const norm = v => v == null ? "" :
+  (typeof v === "number" && Number.isInteger(v) ? String(v) :
+   typeof v === "number" && v === Math.trunc(v) ? String(Math.trunc(v)) : String(v).trim());
+function estLen(v) {
+  if (v == null) return 0;
+  if (typeof v === "boolean") return 5;
+  if (typeof v === "number") {
+    if (v === Math.trunc(v) && Math.abs(v) < 1e15) return Math.trunc(v).toLocaleString("en-US").length;
+    return v.toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }).length;
+  }
+  return String(v).split("\n").reduce((m, s) => Math.max(m, s.length), 0);
+}
+
+/* ---------- sheet model ---------- */
+function parseSheet(u8, sst, wantCols) {   // wantCols: Set of 0-based cols to decode (null = none)
+  const pre = [], rows = [], suf = [], values = new Map();  // values: r*1024+c -> v
+  let stage = 0, pending = [], wrapper = [], hdr = null, cells = [], rw = -1;
+  const close = () => { if (hdr) rows.push({ rw, wrapper, hdr, cells }); hdr = null; cells = []; };
+  for (const [rid, p] of records(u8)) {
+    if (stage === 0) { pre.push([rid, p]); if (rid === 145) stage = 1; }
+    else if (stage === 1) {
+      if (rid === 146) { close(); suf.push([rid, p]); stage = 2; }
+      else if (rid === 37 || rid === 38 || rid === 1024) pending.push([rid, p]);
+      else if (rid === 0) { close(); wrapper = pending; pending = []; hdr = p; rw = i32(p, 0); }
+      else {
+        if (rid >= 1 && rid <= 11) {
+          const col = i32(p, 0);
+          if (!wantCols || wantCols.has(col) || wantCols.has(-1)) {
+            const v = cellValue(rid, p, sst);
+            if (v != null) values.set(rw * 1024 + col, v);
+          }
+        }
+        cells.push([rid, p]);
+      }
+    } else suf.push([rid, p]);
+  }
+  return { pre, rows, suf, values };
+}
+function colMap(sh, col0, minrow0) {
+  const m = new Map();
+  for (const [k, v] of sh.values) {
+    const r = Math.floor(k / 1024), c = k % 1024;
+    if (c === col0 && r >= minrow0) m.set(r, v);
+  }
+  return m;
+}
+
+/* ---------- rebuilders ---------- */
+function deFmla(rid, p) {
+  if (rid === 427) return null;
+  if (rid === 9)  return [5, p.subarray(0, 16)];
+  if (rid === 8)  { const cch = i32(p, 8); return [6, p.subarray(0, 12 + cch * 2)]; }
+  if (rid === 11) return [3, p.subarray(0, 9)];
+  if (rid === 10) return [4, p.subarray(0, 9)];
+  return [rid, p];
+}
+function patchColinfo(p, widths) {
+  const cf = i32(p, 0), cl = i32(p, 4), coldx = i32(p, 8);
+  const flags = p[16] | (p[17] << 8);
+  if (flags & 1) return p;                        // hidden
+  let want = 0;
+  for (let c = cf; c <= cl; c++) want = Math.max(want, widths.get(c) || 0);
+  const neww = Math.round(Math.min(want, RS_MAXW) * 256);
+  if (neww > coldx) { const q = p.slice(); setI32(q, 8, neww); q[16] |= 0x02; return q; }
+  return p;
+}
+function rebuildSheet(sh, top, keep, widths) {
+  const newIdx = new Map(); keep.forEach((r, i) => newIdx.set(r, top + i));
+  const w = new Writer();
+  for (const [rid, p0] of sh.pre) {
+    let p = p0;
+    if (rid === 148) { p = p.slice(); setI32(p, 4, Math.max(top - 1 + keep.length, 0)); }
+    if (rid === 60) p = patchColinfo(p, widths);
+    w.rec(rid, p);
+  }
+  for (const row of sh.rows) {
+    let nn, unhide;
+    if (row.rw < top) { nn = row.rw; unhide = false; }
+    else if (newIdx.has(row.rw)) { nn = newIdx.get(row.rw); unhide = true; }
+    else continue;
+    for (const [rid, p] of row.wrapper) w.rec(rid, p);
+    const q = row.hdr.slice(); setI32(q, 0, nn);
+    if (unhide) q[11] &= ~0x10;
+    w.rec(0, q);
+    for (const [rid, p] of row.cells) {
+      const r = deFmla(rid, p);
+      if (r) w.rec(r[0], r[1]);
+    }
+  }
+  const keptMerges = sh.suf.filter(([rid, p]) => rid === 176 && i32(p, 4) < top).length;
+  let skipAf = false, skipMerge = false;
+  for (const [rid, p0] of sh.suf) {
+    let p = p0;
+    if (rid === 161) { skipAf = true; continue; }
+    if (rid === 162) { skipAf = false; continue; }
+    if (skipAf) continue;
+    if (rid === 177) {
+      if (!keptMerges) { skipMerge = true; continue; }
+      p = p.slice(); setI32(p, 0, keptMerges);
+    } else if (rid === 176) {
+      if (skipMerge || i32(p, 4) >= top) continue;
+    } else if (rid === 178) {
+      if (skipMerge) { skipMerge = false; continue; }
+    }
+    if (rid === 60) p = patchColinfo(p, widths);
+    w.rec(rid, p);
+  }
+  return w.bytes();
+}
+function patchStyles(u8) {
+  const w = new Writer(); let run = 0, prev = -1;
+  for (const [rid, p0] of records(u8)) {
+    let p = p0;
+    if (rid === 47) {
+      if (prev !== 47) run++;
+      if (run === 2) { p = p.slice(); p[12] = (p[12] & ~0x47) | 0x01; p[14] |= 0x04; }
+    }
+    prev = rid;
+    w.rec(rid, p);
+  }
+  return w.bytes();
+}
+
+/* ---------- workbook table ---------- */
+function sheetTable(wbBin, relsXml) {
+  const rels = {};
+  for (const m of relsXml.matchAll(/Id="(rId\d+)"[^>]*Target="([^"]+)"/g)) rels[m[1]] = m[2];
+  const out = [];
+  for (const [rid, p] of records(wbBin)) {
+    if (rid === 156) {
+      const cch = i32(p, 8);
+      const relId = dec16.decode(p.subarray(12, 12 + cch * 2));
+      const o = 12 + cch * 2;
+      const name = wstr(p, o);
+      out.push({ name, path: "xl/" + rels[relId] });
+    }
+  }
+  return out;
+}
+
+/* ---------- main ---------- */
+async function splitXlsb(fileBytes, JSZipLib, progress, baseName) {
+  const say = progress || (() => {});
+  say("Reading workbook…", 2);
+  const zin = await JSZipLib.loadAsync(fileBytes);
+  if (!zin.file("xl/workbook.bin"))
+    throw new Error("This does not look like a .xlsb workbook. Please upload the original .xlsb summary file.");
+  const readU8 = n => zin.file(n).async("uint8array");
+  const readTx = async n => dec8.decode(await readU8(n));
+
+  const table = sheetTable(await readU8("xl/workbook.bin"), await readTx("xl/_rels/workbook.bin.rels"));
+  const sst = parseSst(await readU8("xl/sharedStrings.bin"));
+
+  const wanted = {};   // path -> {name, top, col, mode}
+  for (const t of table) {
+    const cfg = cfgForSheet(t.name);
+    if (cfg) wanted[t.path] = { name: t.name, top: cfg[0], col: cfg[1], mode: cfg[2] };
+  }
+  const need = ["summary", "daywise", "location master", "cust master"];
+  const have = table.map(t => t.name.toLowerCase().trim());
+  for (const n of need) if (!have.includes(n))
+    throw new Error(`Sheet "${n}" not found — the workbook layout has changed. Contact Joshy.`);
+
+  say("Parsing sheets…", 8);
+  const sheets = {};
+  let done = 0;
+  for (const path of Object.keys(wanted)) {
+    sheets[path] = parseSheet(await readU8(path), sst, null);
+    done++; say(`Parsing sheets… (${done}/${Object.keys(wanted).length})`, 8 + 30 * done / Object.keys(wanted).length);
+  }
+  const byName = n => sheets[table.find(t => t.name.toLowerCase().trim() === n).path];
+  const byDump = () => sheets[table.find(t => t.name.toLowerCase().trim().endsWith("dump")).path];
+
+  // maps
+  const plantMap = new Map();
+  { const lm = byName("location master"), a = colMap(lm, 0, 1), b = colMap(lm, 1, 1);
+    for (const [r, v] of a) if (b.has(r)) plantMap.set(norm(v), norm(b.get(r)));
+    const dw = byName("daywise"), tag = colMap(dw, 0, 4), dep = colMap(dw, 2, 4), reg = colMap(dw, 4, 4);
+    for (const [r, t] of tag) {
+      const tt = norm(t);
+      if (tt === "ST" || tt === "ASM" || tt === "RSM") {
+        const p = norm(dep.get(r)), g = norm(reg.get(r));
+        if (p && p !== "Total" && g && g !== "FCS") plantMap.set(p, g);
+      }
+    } }
+  const asmMap = new Map(), stMap = new Map();
+  { const am = byName("asm monthly inc"), a = colMap(am, 0, 4), b = colMap(am, 2, 4);
+    for (const [r, v] of a) if (b.has(r)) asmMap.set(norm(v), norm(b.get(r)));
+    const sm = byName("st monthly inc"), a2 = colMap(sm, 0, 4), b2 = colMap(sm, 3, 4);
+    for (const [r, v] of a2) if (b2.has(r)) stMap.set(norm(v), norm(b2.get(r))); }
+
+  const styles = patchStyles(await readU8("xl/styles.bin"));
+  const ct = (await readTx("[Content_Types].xml")).replace(/<Override[^>]*(?:calcChain|binaryIndex)[^>]*\/>/g, "");
+  const wrels = (await readTx("xl/_rels/workbook.bin.rels")).replace(/<Relationship[^>]*calcChain[^>]*\/>/g, "");
+  const sheetRels = {};
+  for (const nm of Object.keys(zin.files)) {
+    if (/xl\/worksheets\/_rels\/.*\.rels$/.test(nm))
+      sheetRels[nm] = (await readTx(nm)).replace(/<Relationship[^>]*binaryIndex[^>]*\/>/g, "");
+  }
+
+  const ALL = new Set([...Object.keys(RS_REGIONS), ...Object.values(RS_REGIONS)]);
+  const outZip = new JSZipLib();
+  const counts = {};
+  const regions = Object.keys(RS_REGIONS);
+  for (let ri = 0; ri < regions.length; ri++) {
+    const region = regions[ri], code = RS_REGIONS[region];
+    say(`Building ${region}…`, 40 + 55 * ri / regions.length);
+    const match = new Set([region, code]);
+    const newParts = {};
+    counts[region] = {};
+    for (const [path, cfg] of Object.entries(wanted)) {
+      const sh = sheets[path];
+      let keep = [];
+      if (cfg.mode === "keep") {
+        for (const row of sh.rows) if (row.rw >= cfg.top) keep.push(row.rw);
+      } else {
+        const prim = colMap(sh, cfg.col - 1, cfg.top);
+        const cA = (cfg.mode === "asm_qtr" || cfg.mode === "st_qtr" || cfg.mode === "locmaster")
+                   ? colMap(sh, 0, cfg.top) : new Map();
+        const rowsSet = new Set([...prim.keys(), ...cA.keys()]);
+        for (const r of [...rowsSet].sort((a, b) => a - b)) {
+          const v = norm(prim.get(r)); let ok = false;
+          if (cfg.mode === "region") ok = match.has(v);
+          else if (cfg.mode === "plant") ok = plantMap.get(v) === region;
+          else if (cfg.mode === "locmaster") {
+            const mapped = plantMap.get(norm(cA.get(r)));
+            ok = RS_REGIONS[mapped] !== undefined ? mapped === region : v === region;
+          } else if (cfg.mode === "asm_qtr")
+            ok = ALL.has(v) ? match.has(v) : match.has(asmMap.get(norm(cA.get(r))));
+          else if (cfg.mode === "st_qtr")
+            ok = ALL.has(v) ? match.has(v) : match.has(stMap.get(norm(cA.get(r))));
+          if (ok) keep.push(r);
+        }
+      }
+      if (cfg.mode !== "keep") counts[region][cfg.name] = keep.length;
+      const kset = new Set(keep); for (let i = 0; i < cfg.top; i++) kset.add(i);
+      if (cfg.top > 0) kset.add(cfg.top - 1);
+      const widths = new Map();
+      for (const [k, v] of sh.values) {
+        const r = Math.floor(k / 1024), c = k % 1024;
+        if (kset.has(r)) {
+          const e = estLen(v) + RS_PAD;
+          if (e > (widths.get(c) || 0)) widths.set(c, e);
+        }
+      }
+      newParts[path] = rebuildSheet(sh, cfg.top, keep, widths);
+    }
+    const inner = new JSZipLib();
+    for (const nm of Object.keys(zin.files)) {
+      if (zin.files[nm].dir) continue;
+      if (/calcChain|binaryIndex/.test(nm)) continue;
+      let data;
+      if (newParts[nm]) data = newParts[nm];
+      else if (nm === "xl/styles.bin") data = styles;
+      else if (nm === "[Content_Types].xml") data = ct;
+      else if (nm === "xl/_rels/workbook.bin.rels") data = wrels;
+      else if (sheetRels[nm]) data = sheetRels[nm];
+      else data = await readU8(nm);
+      inner.file(nm, data);
+    }
+    const xlsbBytes = await inner.generateAsync(
+      { type: "uint8array", compression: "DEFLATE", compressionOptions: { level: 6 } });
+    outZip.file(`${region} - ${baseName || "Region Split"}.xlsb`, xlsbBytes);
+  }
+  return { outZip, counts, tableNames: table.map(t => t.name) };
+}
+
+if (typeof module !== "undefined") module.exports = { splitXlsb, RS_REGIONS };
+
+</script>
+<script>
+const drop = document.getElementById("drop"), inp = document.getElementById("file");
+const bar = document.getElementById("bar"), fill = document.getElementById("fill");
+const msg = document.getElementById("msg"), dl = document.getElementById("dl"), dla = document.getElementById("dla");
+const tblwrap = document.getElementById("tblwrap"), tbl = document.getElementById("tbl");
+let busy = false;
+
+drop.onclick = () => !busy && inp.click();
+inp.onchange = () => inp.files[0] && go(inp.files[0]);
+["dragover","dragenter"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.add("hover"); }));
+["dragleave","drop"].forEach(e => drop.addEventListener(e, ev => { ev.preventDefault(); drop.classList.remove("hover"); }));
+drop.addEventListener("drop", ev => { if (!busy && ev.dataTransfer.files[0]) go(ev.dataTransfer.files[0]); });
+
+function setP(m, pct) { msg.className = ""; msg.textContent = m; fill.style.width = pct + "%"; }
+
+async function go(file) {
+  busy = true; dl.style.display = "none"; tblwrap.style.display = "none"; bar.style.display = "block";
+  try {
+    if (!/\.xlsb$/i.test(file.name))
+      throw new Error(file.name.endsWith(".xlsx") || file.name.endsWith(".xls")
+        ? "Please upload the original .xlsb file (this page works directly on .xlsb — no conversion needed)."
+        : "Please upload a .xlsb file.");
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const base = file.name.replace(/\.xlsb$/i, "").trim();
+    const t0 = Date.now();
+    const { outZip, counts } = await splitXlsb(bytes, JSZip, setP, base);
+    setP("Packing ZIP…", 96);
+    const blob = await outZip.generateAsync({ type: "blob" });
+    dla.href = URL.createObjectURL(blob);
+    dla.download = "Region Workbooks - " + base + ".zip";
+    setP("Done in " + Math.round((Date.now()-t0)/1000) + "s — 11 region workbooks ready.", 100);
+    dl.style.display = "block";
+    // counts table
+    const regions = Object.keys(counts);
+    const sheets = Object.keys(counts[regions[0]]);
+    tbl.innerHTML = "<thead><tr><th>Sheet</th>" + regions.map(r => "<th>" + r + "</th>").join("") +
+      "</tr></thead><tbody>" + sheets.map(s => "<tr><td>" + s + "</td>" +
+      regions.map(r => "<td>" + counts[r][s] + "</td>").join("") + "</tr>").join("") + "</tbody>";
+    tblwrap.style.display = "block";
+  } catch (e) {
+    fill.style.width = "0"; bar.style.display = "none";
+    msg.className = "err"; msg.textContent = "✖ " + (e.message || e);
+  } finally { busy = false; inp.value = ""; }
+}
+</script>
+</body>
+</html>
